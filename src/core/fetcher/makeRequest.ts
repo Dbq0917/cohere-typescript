@@ -1,4 +1,4 @@
-import { anySignal, getTimeoutSignal } from "./signals";
+import { anySignalWithCleanup, getTimeoutSignal } from "./signals";
 
 /**
  * Cached result of checking whether the current runtime supports
@@ -50,21 +50,26 @@ export const makeRequest = async (
     if (abortSignal != null) {
         signals.push(abortSignal);
     }
-    const newSignals = anySignal(signals);
-    const response = await fetchFn(url, {
-        method: method,
-        headers,
-        body: requestBody,
-        signal: newSignals,
-        credentials: withCredentials ? "include" : undefined,
-        // @ts-ignore
-        duplex,
-        ...(disableCache && isCacheNoStoreSupported() ? { cache: "no-store" as RequestCache } : {}),
-    });
-
-    if (timeoutAbortId != null) {
-        clearTimeout(timeoutAbortId);
+    const { signal: combinedSignal, cleanup } = anySignalWithCleanup(signals);
+    try {
+        return await fetchFn(url, {
+            method: method,
+            headers,
+            body: requestBody,
+            signal: combinedSignal,
+            credentials: withCredentials ? "include" : undefined,
+            // @ts-ignore
+            duplex,
+            ...(disableCache && isCacheNoStoreSupported() ? { cache: "no-store" as RequestCache } : {}),
+        });
+    } finally {
+        // The combined signal only governs the in-flight request. Once the
+        // request settles, unsubscribe from the source signals so listeners
+        // don't accumulate on long-lived caller signals; for streaming
+        // responses, aborting the body afterwards is handled by the Stream.
+        cleanup();
+        if (timeoutAbortId != null) {
+            clearTimeout(timeoutAbortId);
+        }
     }
-
-    return response;
 };

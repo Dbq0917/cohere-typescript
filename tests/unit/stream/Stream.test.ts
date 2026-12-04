@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { Stream } from "../../../src/core/stream/Stream";
 
 describe("Stream", () => {
@@ -469,6 +470,51 @@ describe("Stream", () => {
             }
 
             expect(messages.length).toBe(2);
+        });
+
+        it("should unsubscribe and cancel the underlying read on both early abort and normal completion", async () => {
+            const parse = async (val: unknown) => val as { value: number };
+
+            // Early abort: the subscription is revoked, the reader is released,
+            // and nothing more is emitted afterwards.
+            const abortController = new AbortController();
+            const abortedSource = createReadableStream(['{"value": 1}\n{"value": 2}\n{"value": 3}\n']);
+            const abortedStream = new Stream({
+                stream: abortedSource,
+                parse,
+                eventShape: { type: "json", messageTerminator: "\n" },
+                signal: abortController.signal,
+            });
+
+            const received: unknown[] = [];
+            for await (const message of abortedStream) {
+                received.push(message);
+                abortController.abort();
+            }
+
+            expect(received).toEqual([{ value: 1 }]);
+            expect(getEventListeners(abortController.signal, "abort")).toHaveLength(0);
+            expect(abortedSource.locked).toBe(false);
+            expect((await abortedStream[Symbol.asyncIterator]().next()).done).toBe(true);
+
+            // Normal completion: the same teardown path revokes the subscription.
+            const completionController = new AbortController();
+            const completedSource = createReadableStream(['{"value": 1}\n{"value": 2}\n']);
+            const completedStream = new Stream({
+                stream: completedSource,
+                parse,
+                eventShape: { type: "json", messageTerminator: "\n" },
+                signal: completionController.signal,
+            });
+
+            const all: unknown[] = [];
+            for await (const message of completedStream) {
+                all.push(message);
+            }
+
+            expect(all).toEqual([{ value: 1 }, { value: 2 }]);
+            expect(getEventListeners(completionController.signal, "abort")).toHaveLength(0);
+            expect(completedSource.locked).toBe(false);
         });
     });
 

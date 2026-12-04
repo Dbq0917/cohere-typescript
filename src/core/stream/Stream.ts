@@ -47,11 +47,14 @@ export class Stream<T> implements AsyncIterable<T> {
     private streamTerminator: string | undefined;
     private eventDiscriminator: string | undefined;
     private controller: AbortController = new AbortController();
+    private signal: AbortSignal | undefined;
+    private abortListener: (() => void) | undefined;
     private decoder: TextDecoder | undefined;
 
     constructor({ stream, parse, eventShape, signal }: Stream.Args & { parse: (val: unknown) => Promise<T> }) {
         this.stream = stream;
         this.parse = parse;
+        this.signal = signal;
         if (eventShape.type === "sse") {
             this.prefix = DATA_PREFIX;
             this.messageTerminator = "\n";
@@ -60,7 +63,6 @@ export class Stream<T> implements AsyncIterable<T> {
         } else {
             this.messageTerminator = eventShape.messageTerminator;
         }
-        signal?.addEventListener("abort", () => this.controller.abort());
 
         // Initialize shared TextDecoder
         if (typeof TextDecoder !== "undefined") {
@@ -69,22 +71,60 @@ export class Stream<T> implements AsyncIterable<T> {
     }
 
     private async *iterMessages(): AsyncGenerator<T, void> {
-        if (this.eventDiscriminator != null) {
-            yield* this.iterSseEvents();
-        } else {
-            yield* this.iterDataMessages();
+        this.subscribeToAbortSignal();
+        try {
+            if (this.eventDiscriminator != null) {
+                yield* this.iterSseEvents();
+            } else {
+                yield* this.iterDataMessages();
+            }
+        } finally {
+            this.teardown();
+        }
+    }
+
+    private subscribeToAbortSignal(): void {
+        if (this.signal == null) {
+            return;
+        }
+        if (this.signal.aborted) {
+            this.controller.abort();
+            return;
+        }
+        this.abortListener = () => this.controller.abort();
+        this.signal.addEventListener("abort", this.abortListener);
+    }
+
+    /**
+     * Unsubscribes from the abort signal and cancels the underlying read.
+     * Runs exactly once per iteration, whether the stream completed,
+     * was aborted, or the consumer stopped early.
+     */
+    private teardown(): void {
+        if (this.abortListener != null) {
+            this.signal?.removeEventListener("abort", this.abortListener);
+            this.abortListener = undefined;
+        }
+        if (!this.controller.signal.aborted) {
+            this.controller.abort();
         }
     }
 
     private async *iterDataMessages(): AsyncGenerator<T, void> {
-        const stream = readableStreamAsyncIterable<any>(this.stream);
+        const stream = readableStreamAsyncIterable<any>(this.stream, this.controller.signal);
         let buf = "";
         let prefixSeen = false;
         for await (const chunk of stream) {
+            if (this.controller.signal.aborted) {
+                return;
+            }
             buf += this.decodeChunk(chunk);
 
             let terminatorIndex: number;
             while ((terminatorIndex = buf.indexOf(this.messageTerminator)) >= 0) {
+                if (this.controller.signal.aborted) {
+                    return;
+                }
                 let line = buf.slice(0, terminatorIndex);
                 buf = buf.slice(terminatorIndex + this.messageTerminator.length);
 
@@ -112,16 +152,22 @@ export class Stream<T> implements AsyncIterable<T> {
     }
 
     private async *iterSseEvents(): AsyncGenerator<T, void> {
-        const stream = readableStreamAsyncIterable<any>(this.stream);
+        const stream = readableStreamAsyncIterable<any>(this.stream, this.controller.signal);
         let buf = "";
         let eventType: string | undefined;
         let dataValue: string | undefined;
 
         for await (const chunk of stream) {
+            if (this.controller.signal.aborted) {
+                return;
+            }
             buf += this.decodeChunk(chunk);
 
             let terminatorIndex: number;
             while ((terminatorIndex = buf.indexOf("\n")) >= 0) {
+                if (this.controller.signal.aborted) {
+                    return;
+                }
                 const line = buf.slice(0, terminatorIndex).replace(/\r$/, "");
                 buf = buf.slice(terminatorIndex + 1);
 
@@ -147,7 +193,7 @@ export class Stream<T> implements AsyncIterable<T> {
             }
         }
 
-        if (dataValue != null) {
+        if (dataValue != null && !this.controller.signal.aborted) {
             const message = await this.dispatchSseEvent(dataValue, eventType);
             if (message != null) {
                 yield message;
@@ -203,29 +249,95 @@ export class Stream<T> implements AsyncIterable<T> {
  * Browser polyfill for ReadableStream
  */
 // biome-ignore lint/suspicious/noExplicitAny: allow explicit any
-export function readableStreamAsyncIterable<T>(stream: any): AsyncIterableIterator<T> {
+export function readableStreamAsyncIterable<T>(stream: any, signal?: AbortSignal): AsyncIterableIterator<T> {
     if (stream[Symbol.asyncIterator]) {
+        if (signal != null) {
+            const iterator: AsyncIterator<T> = stream[Symbol.asyncIterator]();
+            return {
+                async next() {
+                    if (signal.aborted) {
+                        await iterator.return?.();
+                        return { done: true, value: undefined };
+                    }
+                    return iterator.next();
+                },
+                async return() {
+                    await iterator.return?.();
+                    return { done: true, value: undefined };
+                },
+                [Symbol.asyncIterator]() {
+                    return this;
+                },
+            };
+        }
         return stream;
     }
 
     const reader = stream.getReader();
+    let closed = false;
+
+    const cancelReader = (): void => {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        reader.cancel().catch(() => {});
+        try {
+            reader.releaseLock();
+        } catch {
+            // A read may still be pending on older runtimes; the cancel above
+            // settles it and the lock is released once it resolves.
+        }
+    };
+
+    const removeAbortListener = (): void => {
+        signal?.removeEventListener("abort", cancelReader);
+    };
+
+    if (signal != null) {
+        if (signal.aborted) {
+            cancelReader();
+        } else {
+            signal.addEventListener("abort", cancelReader);
+        }
+    }
+
     return {
         async next() {
+            if (closed) {
+                return { done: true, value: undefined };
+            }
+            let result: IteratorResult<T>;
             try {
-                const result = await reader.read();
-                if (result?.done) {
-                    reader.releaseLock();
-                } // release lock when stream becomes closed
-                return result;
+                result = await reader.read();
             } catch (e) {
-                reader.releaseLock(); // release lock when stream becomes errored
+                if (!closed) {
+                    closed = true;
+                    removeAbortListener();
+                    reader.releaseLock(); // release lock when stream becomes errored
+                }
                 throw e;
             }
+            if (closed) {
+                // Aborted while the read was pending; cancelReader already
+                // released the lock and buffered nothing further.
+                return { done: true, value: undefined };
+            }
+            if (result?.done) {
+                closed = true;
+                removeAbortListener();
+                reader.releaseLock();
+            } // release lock when stream becomes closed
+            return result;
         },
         async return() {
-            const cancelPromise = reader.cancel();
-            reader.releaseLock();
-            await cancelPromise;
+            removeAbortListener();
+            if (!closed) {
+                closed = true;
+                const cancelPromise = reader.cancel();
+                reader.releaseLock();
+                await cancelPromise;
+            }
             return { done: true, value: undefined };
         },
         [Symbol.asyncIterator]() {
