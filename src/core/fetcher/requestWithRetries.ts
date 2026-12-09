@@ -53,6 +53,7 @@ export async function requestWithRetries(
     for (let i = 0; i < maxRetries; ++i) {
         if ([408, 429].includes(response.status) || response.status >= 500) {
             const delay = getRetryDelayFromHeaders(response, i);
+            await response.body?.cancel().catch(() => undefined);
 
             await new Promise((resolve) => setTimeout(resolve, delay));
             response = await requestFn();

@@ -12,8 +12,10 @@ export function handleNonStatusCodeError(
     switch (error.reason) {
         case "non-json":
             throw new errors.CohereError({
+                message: `Received a non-JSON response from ${method} ${path} with HTTP status ${error.statusCode.toString()}.`,
                 statusCode: error.statusCode,
                 body: error.rawBody,
+                bodyMetadata: error.bodyMetadata,
                 rawResponse: rawResponse,
             });
         case "body-is-null":

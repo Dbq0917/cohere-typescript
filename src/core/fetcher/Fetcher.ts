@@ -7,11 +7,12 @@ import { EndpointSupplier } from "./EndpointSupplier";
 import { getErrorResponseBody } from "./getErrorResponseBody";
 import { getFetchFn } from "./getFetchFn";
 import { getRequestBody } from "./getRequestBody";
-import { getResponseBody } from "./getResponseBody";
+import { getResponseBody, isNonJsonResponseBodyEnvelope } from "./getResponseBody";
 import { Headers } from "./Headers";
 import { makeRequest } from "./makeRequest";
 import { abortRawResponse, toRawResponse, unknownRawResponse } from "./RawResponse";
 import { requestWithRetries } from "./requestWithRetries";
+import { BOUNDED_ERROR_BODY_BRAND, type BoundedErrorBody, type BoundedResponseBodyMetadata } from "./safeResponseBody";
 
 export type FetchFunction = <R = unknown>(args: Fetcher.Args) => Promise<APIResponse<R, Fetcher.Error>>;
 
@@ -47,6 +48,7 @@ export declare namespace Fetcher {
         reason: "non-json";
         statusCode: number;
         rawBody: string;
+        bodyMetadata?: BoundedResponseBodyMetadata;
     }
 
     export interface BodyIsNullError {
@@ -215,6 +217,38 @@ function redactUrl(url: string): string {
     return url.slice(0, queryStart + 1) + redactedParams.join("&") + url.slice(queryEnd);
 }
 
+async function readErrorResponseBodySafely(response: Response, logger: Logger): Promise<unknown> {
+    try {
+        return await getErrorResponseBody(response);
+    } catch (error) {
+        const preview = `Unable to read the error response body: ${
+            error instanceof Error ? error.message : toJson(error)
+        }`;
+        logger.error("Failed to read error response body", {
+            url: redactUrl(response.url),
+            statusCode: response.status,
+            errorMessage: error instanceof Error ? error.message : toJson(error),
+        });
+        const boundedBody: BoundedErrorBody = {
+            kind: BOUNDED_ERROR_BODY_BRAND,
+            preview,
+            metadata: {
+                kind: "unknown",
+                truncated: false,
+                previewChars: preview.length,
+                maxPreviewChars: preview.length,
+                bytesRead: 0,
+                charsRead: preview.length,
+                bom: false,
+                contentType: response.headers.get("content-type") ?? undefined,
+                contentLength: undefined,
+                url: response.url,
+            },
+        };
+        return boundedBody;
+    }
+}
+
 async function getHeaders(args: Fetcher.Args): Promise<Headers> {
     const newHeaders: Headers = new Headers();
 
@@ -300,6 +334,13 @@ export async function fetcherImpl<R = unknown>(args: Fetcher.Args): Promise<APIR
                 logger.debug("HTTP request succeeded", metadata);
             }
             const body = await getResponseBody(response, args.responseType);
+            if (isNonJsonResponseBodyEnvelope(body)) {
+                return {
+                    ok: false,
+                    error: body.error,
+                    rawResponse: toRawResponse(response),
+                };
+            }
             return {
                 ok: true,
                 body: body as R,
@@ -321,7 +362,7 @@ export async function fetcherImpl<R = unknown>(args: Fetcher.Args): Promise<APIR
                 error: {
                     reason: "status-code",
                     statusCode: response.status,
-                    body: await getErrorResponseBody(response),
+                    body: await readErrorResponseBodySafely(response, logger),
                 },
                 rawResponse: toRawResponse(response),
             };

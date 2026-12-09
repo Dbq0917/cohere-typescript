@@ -1,33 +1,37 @@
 import { fromJson } from "../json";
 import { getResponseBody } from "./getResponseBody";
+import {
+    createBoundedErrorBody,
+    isJsonContentType,
+    normalizeContentType,
+    readBoundedResponseBody,
+    stripUtf8Bom,
+} from "./safeResponseBody";
 
 export async function getErrorResponseBody(response: Response): Promise<unknown> {
-    let contentType = response.headers.get("Content-Type")?.toLowerCase();
-    if (contentType == null || contentType.length === 0) {
+    const contentType = normalizeContentType(response.headers.get("Content-Type"));
+    if (contentType == null) {
         return getResponseBody(response);
     }
 
-    if (contentType.indexOf(";") !== -1) {
-        contentType = contentType.split(";")[0]?.trim() ?? "";
-    }
-    switch (contentType) {
-        case "application/hal+json":
-        case "application/json":
-        case "application/ld+json":
-        case "application/problem+json":
-        case "application/vnd.api+json":
-        case "text/json": {
-            const text = await response.text();
-            return text.length > 0 ? fromJson(text) : undefined;
-        }
-        default:
-            if (contentType.startsWith("application/vnd.") && contentType.endsWith("+json")) {
-                const text = await response.text();
-                return text.length > 0 ? fromJson(text) : undefined;
-            }
+    const body = await readBoundedResponseBody(response, { contentType });
 
-            // Fallback to plain text if content type is not recognized
-            // Even if no body is present, the response will be an empty string
-            return await response.text();
+    if (isJsonContentType(contentType)) {
+        if (!body.truncated && body.preview.length > 0) {
+            try {
+                return fromJson(stripUtf8Bom(body.preview));
+            } catch {
+                return body.preview;
+            }
+        }
+        if (body.truncated) {
+            return createBoundedErrorBody(body, response, contentType);
+        }
+        return undefined;
     }
+
+    if (body.truncated) {
+        return createBoundedErrorBody(body, response, contentType);
+    }
+    return body.preview;
 }
